@@ -1,7 +1,8 @@
 __pycache__/
 *.pyc
 .venv/
-venv/
-output/
 fonts/*.ttf
-.DS_Store
+fonts/*.otf
+output/
+*.jpg
+!assets/demo_preview.jpg

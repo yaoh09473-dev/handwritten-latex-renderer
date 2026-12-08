@@ -1,329 +1,279 @@
-import re
+"""
+hw_renderer.py — 逼真手写中文 + LaTeX 数学公式方格纸渲染引擎 (V4 精简版)
+
+特性：
+- 仅露出窄幅纸张边界与贴边投影（无木桌背景），纯代码生成 5mm 淡灰蓝方格线与 80g 纸张多尺度肌理；
+- 中文逐字独立抖动 + LaTeX 公式手写体渲染（默认钟齐志莽行书 + Caveat）；
+- 物理正片叠底墨迹合成，自然吸收纸面光影、纤维颗粒与方格底纹。
+"""
+
 import os
-import hashlib
+import re
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
-from PIL import Image, ImageFilter
-from scipy.ndimage import map_coordinates, gaussian_filter
+from PIL import Image
+from scipy.ndimage import affine_transform, gaussian_filter, map_coordinates
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FONT_ZH = os.environ.get("HW_FONT_ZH", os.path.join(REPO_ROOT, "fonts", "LongCang-Regular.ttf"))
-FONT_EN = os.environ.get("HW_FONT_EN", os.path.join(REPO_ROOT, "fonts", "Kalam-Regular.ttf"))
-
-font_manager.fontManager.addfont(FONT_ZH)
-font_manager.fontManager.addfont(FONT_EN)
-ZH_NAME = font_manager.FontProperties(fname=FONT_ZH).get_name()
-EN_NAME = font_manager.FontProperties(fname=FONT_EN).get_name()
-
-plt.rcParams["font.family"] = [ZH_NAME, EN_NAME]
-plt.rcParams["mathtext.fontset"] = "custom"
-plt.rcParams["mathtext.rm"] = EN_NAME
-plt.rcParams["mathtext.it"] = EN_NAME
-plt.rcParams["mathtext.bf"] = EN_NAME
-plt.rcParams["axes.unicode_minus"] = False
-
-W = 1240
-DPI = 150
-TOP_MARGIN = 135
-LINE_SPACING = 66
-
-_PAPER_CACHE = {}
+_RE_MATH = re.compile(r"(\$[^$]+\$)")
+_RE_LE = re.compile(r"\\le(?![a-zA-Z])")
+_RE_GE = re.compile(r"\\ge(?![a-zA-Z])")
 
 
-def _get_paper_albedo(w, h, variant):
-    key = (w, h, variant)
-    if key in _PAPER_CACHE:
-        return _PAPER_CACHE[key]
+def setup_fonts(font_zh: str, font_en: str, font_zh_fallback: str | None = None) -> None:
+    """注册中文字体与 LaTeX 数学手写字体。"""
+    font_manager.fontManager.addfont(font_zh)
+    families = [font_manager.FontProperties(fname=font_zh).get_name()]
 
-    rng = np.random.default_rng(1000 + variant * 37)
-    albedo = np.ones((h, w, 3), dtype=np.float32)
-    albedo[:, :, 0] = 0.965
-    albedo[:, :, 1] = 0.952
-    albedo[:, :, 2] = 0.922
+    if font_zh_fallback and os.path.exists(font_zh_fallback):
+        font_manager.fontManager.addfont(font_zh_fallback)
+        families.append(font_manager.FontProperties(fname=font_zh_fallback).get_name())
 
-    # Multi-scale paper pulp texture
-    coarse = gaussian_filter(rng.normal(0, 1.0, (max(8, h // 8), max(8, w // 8))).astype(np.float32), sigma=8)
-    coarse = np.array(Image.fromarray(coarse).resize((w, h), Image.BILINEAR))
-    coarse = coarse / (np.std(coarse) + 1e-6) * 0.012
+    font_manager.fontManager.addfont(font_en)
+    en_name = font_manager.FontProperties(fname=font_en).get_name()
+    families.append(en_name)
 
-    medium = gaussian_filter(rng.normal(0, 1.0, (max(16, h // 2), max(16, w // 2))).astype(np.float32), sigma=3.0)
-    medium = np.array(Image.fromarray(medium).resize((w, h), Image.BILINEAR))
-    medium = medium / (np.std(medium) + 1e-6) * 0.009
+    plt.rcParams.update({
+        "font.family": families,
+        "mathtext.fontset": "custom",
+        "mathtext.rm": en_name,
+        "mathtext.it": en_name,
+        "mathtext.bf": en_name,
+        "mathtext.cal": en_name,
+        "axes.unicode_minus": False,
+    })
 
-    fine = rng.normal(0, 0.010, (h, w)).astype(np.float32)
-    fine_h = gaussian_filter(fine, sigma=(0.5, 1.8)) * 0.8
-    fine_v = gaussian_filter(fine, sigma=(1.8, 0.5)) * 0.4
-    tex = coarse + medium + fine_h + fine_v
 
-    albedo += tex[:, :, None]
-    albedo[:, :, 0] += fine_h * 0.25
-    albedo[:, :, 2] -= fine_h * 0.20
-
-    # Soft horizontal ruled lines
-    line_rgb = np.array([0.70, 0.77, 0.85], dtype=np.float32)
-    for y in range(TOP_MARGIN, h - 75, LINE_SPACING):
-        alpha = 0.48
-        albedo[y:y+2, 65:w-65, :] = (1 - alpha) * albedo[y:y+2, 65:w-65, :] + alpha * line_rgb
-
-    # Subtle red left margin line
-    margin_x = 112
-    red_rgb = np.array([0.86, 0.65, 0.65], dtype=np.float32)
-    albedo[85:h-60, margin_x:margin_x+2, :] = (
-        0.60 * albedo[85:h-60, margin_x:margin_x+2, :] + 0.40 * red_rgb
+def _smooth_field(
+    rng: np.random.Generator,
+    w: int,
+    h: int,
+    downscale: int,
+    sigma: float,
+    mean: float = 0.0,
+    std: float = 1.0,
+) -> np.ndarray:
+    """在低分辨率网格生成平滑高斯随机场并双线性上采样至 (h, w)。"""
+    field = gaussian_filter(
+        rng.normal(mean, std, (h // downscale, w // downscale)).astype(np.float32),
+        sigma=sigma,
     )
-
-    albedo = np.clip(albedo, 0.0, 1.0)
-    if len(_PAPER_CACHE) > 24:
-        _PAPER_CACHE.clear()
-    _PAPER_CACHE[key] = albedo
-    return albedo
+    return np.asarray(Image.fromarray(field).resize((w, h), Image.BILINEAR), dtype=np.float32)
 
 
-def _compute_lighting_field(w, h, variant):
+def _rotate_layer(arr: np.ndarray, tilt_deg: float) -> np.ndarray:
+    """绕图像中心旋转二维图层。"""
+    if abs(tilt_deg) <= 1e-3:
+        return arr
+    h, w = arr.shape
+    rad = np.deg2rad(tilt_deg)
+    c_a, s_a = np.cos(rad), np.sin(rad)
+    rot_m = np.array([[c_a, s_a], [-s_a, c_a]], dtype=np.float32)
+    center = np.array([h * 0.5, w * 0.5], dtype=np.float32)
+    return affine_transform(arr, rot_m, offset=center - rot_m @ center, order=1, mode="constant", cval=0.0)
+
+
+def _make_paper_mask(w: int, h: int, margin_x: int, margin_y: int, tilt_deg: float) -> np.ndarray:
+    """生成带轻微手持拍摄倾角的白纸掩码 (0..1 float32)。"""
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    u = xx / w
-    v = yy / h
-
-    # Slight lamp position variety across sheets
-    lamp_positions = [
-        (0.82, 0.14),
-        (0.76, 0.18),
-        (0.24, 0.14),
-        (0.85, 0.22),
-        (0.68, 0.12),
-        (0.32, 0.16),
-    ]
-    lu, lv = lamp_positions[variant % len(lamp_positions)]
-    dist2 = ((u - lu) * 1.1) ** 2 + ((v - lv) * 1.25) ** 2
-    lamp = 1.04 - 0.23 * (1.0 - np.exp(-dist2 * 1.35))
-
-    phase = (variant % 6) * 0.7
-    wave = (
-        0.020 * np.sin(u * 3.6 + v * 1.3 + phase)
-        + 0.013 * np.cos(v * 5.0 - u * 1.1 + phase * 0.5)
-    )
-    spine_shadow = 1.0 - 0.15 * np.exp(-((u / 0.075) ** 1.7))
-
-    su = 0.12 if lu > 0.5 else 0.88
-    shadow_d2 = ((u - su) / 0.45) ** 2 + ((v - 0.96) / 0.35) ** 2
-    soft_shadow = 1.0 - 0.10 * np.exp(-shadow_d2 * 1.6)
-
-    illum = lamp * spine_shadow * soft_shadow + wave
-    rad2 = (u - 0.5) ** 2 + (v - 0.5) ** 2
-    lens_vig = 1.0 - 0.15 * rad2
-
-    r_gain = illum * (1.016 - 0.022 * (1.0 - lamp)) * lens_vig
-    g_gain = illum * 1.000 * lens_vig
-    b_gain = illum * (0.974 + 0.028 * (1.0 - lamp)) * lens_vig
-    return np.stack([r_gain, g_gain, b_gain], axis=-1)
+    cx, cy = w * 0.5, h * 0.5
+    rad = np.deg2rad(tilt_deg)
+    cos_a, sin_a = np.cos(rad), np.sin(rad)
+    xr = (xx - cx) * cos_a - (yy - cy) * sin_a + cx
+    yr = (xx - cx) * sin_a + (yy - cy) * cos_a + cy
+    mask = ((xr >= margin_x) & (xr <= w - margin_x) & (yr >= margin_y) & (yr <= h - margin_y)).astype(np.float32)
+    return gaussian_filter(mask, sigma=0.9)
 
 
-def _draw_embedded_plot(ax, plot_id, y_top, ink):
-    """Draw a hand-drawn style mini-plot directly in pixel coordinates."""
-    if plot_id == "hist_6_2_2":
-        # Histogram for 习题 6.2 2: [183.5,192.5)..[219.5,228.5), freqs=[3,4,6,6,1], width=9, density=f/(20*9)
-        x0, y0, pw, ph = 250, y_top + 260, 740, 220
-        # Axes
-        ax.plot([x0, x0 + pw], [y0, y0], color=ink, lw=1.8)
-        ax.plot([x0, x0], [y0, y0 - ph - 20], color=ink, lw=1.8)
-        ax.text(x0 + pw + 10, y0 + 6, "质量(g)", fontsize=13, color=ink)
-        ax.text(x0 - 45, y0 - ph - 28, "频率/组距", fontsize=13, color=ink)
-        edges = ["183.5", "192.5", "201.5", "210.5", "219.5", "228.5"]
-        dens = [3/180, 2/180, 8/180, 6/180, 1/180]
-        max_d = 0.05
-        bar_w = (pw - 80) / 5.0
-        start_x = x0 + 35
-        for i, d in enumerate(dens):
-            bx = start_x + i * bar_w
-            bh = (d / max_d) * ph
-            ax.plot([bx, bx, bx + bar_w, bx + bar_w], [y0, y0 - bh, y0 - bh, y0], color=ink, lw=1.8)
-            ax.text(bx + bar_w * 0.5, y0 - bh - 10, f"{d:.4f}", fontsize=11.5, color=ink, ha="center")
-        for i, lb in enumerate(edges):
-            ex = start_x + i * bar_w
-            ax.plot([ex, ex], [y0, y0 + 6], color=ink, lw=1.3)
-            ax.text(ex, y0 + 26, lb, fontsize=11.5, color=ink, ha="center")
-        return 320
+def build_grid_paper_canvas(
+    w: int = 1600,
+    h: int = 2360,
+    margin_x: int = 44,
+    margin_y: int = 46,
+    grid_step: int = 36,
+    grid_inset_x: int = 64,
+    grid_inset_y: int = 72,
+    grid_color: tuple[float, float, float] = (0.64, 0.69, 0.73),
+    grid_alpha: float = 0.42,
+    texture_strength: float = 1.15,
+    tilt_deg: float = -0.55,
+    seed: int = 202612,
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int]]:
+    """纯代码生成「窄边纸张边界 + 80g 纹理纸 + 5mm 方格线」画布。"""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    gx, gy = xx / w, yy / h
+    lamp_grad = 0.62 * gx + 0.38 * (1.0 - gy)
 
-    elif plot_id == "cdf_2_3_3":
-        # CDF of (0-1) distribution
-        x0, y0, pw, ph = 280, y_top + 220, 620, 175
-        ax.plot([x0 - 60, x0 + pw], [y0, y0], color=ink, lw=1.8)
-        ax.plot([x0 + 140, x0 + 140], [y0 + 20, y0 - ph - 25], color=ink, lw=1.8)
-        ox = x0 + 140
-        ax.text(x0 + pw + 10, y0 + 6, r"$x$", fontsize=14, color=ink)
-        ax.text(ox + 10, y0 - ph - 25, r"$F(x)$", fontsize=14, color=ink)
-        y1 = y0 - ph * 0.88
-        yp = y0 - ph * 0.50
-        x1 = ox + 190
-        # Segments
-        ax.plot([x0 - 50, ox], [y0, y0], color=ink, lw=2.3)
-        ax.plot([ox, x1], [yp, yp], color=ink, lw=2.3)
-        ax.plot([x1, x0 + pw - 20], [y1, y1], color=ink, lw=2.3)
-        # Dashed guides
-        ax.plot([x1, x1], [y0, y1], color=ink, lw=1.0, ls="--", alpha=0.6)
-        ax.plot([ox, x1], [y1, y1], color=ink, lw=1.0, ls="--", alpha=0.6)
-        # Labels
-        ax.text(ox - 16, y0 + 22, "0", fontsize=13, color=ink)
-        ax.text(x1 - 6, y0 + 22, "1", fontsize=13, color=ink)
-        ax.text(ox - 58, yp + 5, r"$1-p$", fontsize=13, color=ink)
-        ax.text(ox - 24, y1 + 5, "1", fontsize=13, color=ink)
-        return 270
+    # 1) 素色浅灰底衬 + 纸缘环境投影
+    bg_lum = 0.77 + 0.045 * lamp_grad + gaussian_filter(rng.normal(0, 1, (h, w)).astype(np.float32), 1.1) * 0.008
+    backdrop = np.clip(np.stack([bg_lum + 0.006, bg_lum + 0.002, bg_lum - 0.008], axis=-1), 0.0, 1.0)
 
-    elif plot_id == "cdf_2_3_4":
-        # CDF of X in {-2,-1,0,1} with probs 1/5, 1/6, 1/3, 3/10 -> cum: 0, 1/5(0.2), 11/30(0.367), 7/10(0.7), 1
-        x0, y0, pw, ph = 240, y_top + 240, 720, 195
-        ox = x0 + 380
-        ax.plot([x0, x0 + pw], [y0, y0], color=ink, lw=1.8)
-        ax.plot([ox, ox], [y0 + 20, y0 - ph - 25], color=ink, lw=1.8)
-        ax.text(x0 + pw + 10, y0 + 6, r"$x$", fontsize=14, color=ink)
-        ax.text(ox + 10, y0 - ph - 25, r"$F(x)$", fontsize=14, color=ink)
-        dx = 125
-        xs = [ox - 2*dx, ox - dx, ox, ox + dx]
-        ys = [y0 - ph*0.20, y0 - ph*0.367, y0 - ph*0.70, y0 - ph*1.00]
-        # Steps
-        ax.plot([x0 + 15, xs[0]], [y0, y0], color=ink, lw=2.2)
-        ax.plot([xs[0], xs[1]], [ys[0], ys[0]], color=ink, lw=2.2)
-        ax.plot([xs[1], xs[2]], [ys[1], ys[1]], color=ink, lw=2.2)
-        ax.plot([xs[2], xs[3]], [ys[2], ys[2]], color=ink, lw=2.2)
-        ax.plot([xs[3], x0 + pw - 20], [ys[3], ys[3]], color=ink, lw=2.2)
-        for xv, lb in zip(xs, ["-2", "-1", "0", "1"]):
-            ax.plot([xv, xv], [y0, y0 + 5], color=ink, lw=1.3)
-            ax.text(xv, y0 + 24, lb, fontsize=12.5, color=ink, ha="center")
-        for yv, lb in zip(ys, [r"$\frac{1}{5}$", r"$\frac{11}{30}$", r"$\frac{7}{10}$", "1"]):
-            ax.text(ox - 32, yv + 4, lb, fontsize=11.5, color=ink, ha="right")
-        return 290
-    return 0
+    paper_mask = _make_paper_mask(w, h, margin_x, margin_y, tilt_deg)
+    shadow_soft = gaussian_filter(np.roll(np.roll(paper_mask, 12, axis=0), -10, axis=1), sigma=18.0)
+    shadow_tight = gaussian_filter(np.roll(np.roll(paper_mask, 4, axis=0), -3, axis=1), sigma=3.5)
+    canvas = backdrop * (1.0 - 0.24 * shadow_soft - 0.22 * shadow_tight)[:, :, None]
 
+    # 2) 纸张光照基底 + 多尺度物理肌理（颗粒、毡纹、纤维、顺光微起伏软折痕）
+    paper = np.stack([
+        0.922 + 0.052 * lamp_grad,
+        0.916 + 0.048 * lamp_grad,
+        0.902 + 0.040 * lamp_grad,
+    ], axis=-1)
 
-def render_problem_image(items, out_path, seed_str=""):
-    """Render a list of structured items onto a realistic handwritten notebook page."""
-    h_seed = int(hashlib.md5((seed_str or out_path).encode("utf-8")).hexdigest()[:8], 16)
-    rng = np.random.default_rng(h_seed)
-    variant = h_seed % 6
-
-    # Estimate required height dynamically
-    est_rows = 1.5
-    for kind, content in items:
-        if kind == "title":
-            est_rows += 1.2
-        elif kind in ("text", "indent"):
-            est_rows += 1.05
-        elif kind == "math":
-            est_rows += 1.45
-        elif kind == "table":
-            est_rows += len(content) * 0.85 + 0.7
-        elif kind == "plot":
-            est_rows += 5.0
-    H = max(1860, int(TOP_MARGIN + est_rows * LINE_SPACING + 160))
-
-    fig = plt.figure(figsize=(W / DPI, H / DPI), dpi=DPI, facecolor="none")
-    ax = fig.add_axes([0, 0, 1, 1], facecolor="none")
-    ax.set_xlim(0, W)
-    ax.set_ylim(H, 0)
-    ax.axis("off")
-
-    ink = "#1c222e"
-    renderer = fig.canvas.get_renderer()
-    cur_y = TOP_MARGIN - 8
-
-    def place_text(x, y, s, size, rot_range=0.38):
-        s = re.sub(r'\\le(?![a-zA-Z])', r'\\leq', s)
-        s = re.sub(r'\\ge(?![a-zA-Z])', r'\\geq', s)
-        jx = float(rng.uniform(-3.0, 3.0))
-        jy = float(rng.uniform(-1.8, 1.8))
-        rot = float(rng.uniform(-rot_range, rot_range))
-        t = ax.text(
-            x + jx, y + jy, s,
-            fontsize=size, color=ink,
-            va="baseline", ha="left",
-            rotation=rot, rotation_mode="anchor",
+    tooth = (
+        0.015 * gaussian_filter(rng.normal(0, 1, (h, w)).astype(np.float32), 0.7)
+        + 0.012 * gaussian_filter(rng.normal(0, 1, (h, w)).astype(np.float32), 1.9)
+        + 0.0055 * (
+            gaussian_filter(rng.normal(0, 1, (h, w)).astype(np.float32), (0.9, 5.5))
+            + gaussian_filter(rng.normal(0, 1, (h, w)).astype(np.float32), (5.5, 0.9))
         )
-        # Auto-fit horizontally so nothing ever overflows right edge
-        bbox = t.get_window_extent(renderer=renderer)
-        max_right = W - 55
-        if bbox.x1 > max_right and bbox.width > 0:
-            scale = (max_right - (x + jx)) / bbox.width
-            new_size = max(10.5, size * scale * 0.97)
-            t.set_fontsize(new_size)
-        return t
+    )
+    pulp = _smooth_field(rng, w, h, downscale=2, sigma=3.5)
+    fibers = (
+        gaussian_filter((rng.uniform(0, 1, (h, w)).astype(np.float32) > 0.9965).astype(np.float32), (0.7, 2.6))
+        + gaussian_filter((rng.uniform(0, 1, (h, w)).astype(np.float32) > 0.9965).astype(np.float32), (2.6, 0.7))
+    )
+    undulation = _smooth_field(rng, w, h, downscale=8, sigma=5.5)
+    soft_crease = np.exp(-(((gy - (0.52 + 0.025 * gx + 0.01 * np.sin(gx * 5.0))) / 0.018) ** 2)) * 0.32
+    gy_h, gx_h = np.gradient(undulation * 1.45 + soft_crease)
+    relief = np.clip((0.72 * gx_h - 0.69 * gy_h) * 2.8, -0.028, 0.028)
 
-    for kind, content in items:
-        if kind == "title":
-            place_text(132, cur_y, content, size=20.5, rot_range=0.28)
-            cur_y += LINE_SPACING * 1.15
-        elif kind == "text":
-            place_text(138, cur_y, content, size=16.5, rot_range=0.38)
-            cur_y += LINE_SPACING * 1.02
-        elif kind == "indent":
-            place_text(165, cur_y, content, size=16.0, rot_range=0.38)
-            cur_y += LINE_SPACING * 1.02
-        elif kind == "math":
-            cur_y += LINE_SPACING * 0.22
-            place_text(200, cur_y, content, size=17.5, rot_range=0.32)
-            cur_y += LINE_SPACING * 1.22
-        elif kind == "table":
-            rows = content
-            n_rows = len(rows)
-            n_cols = max(len(r) for r in rows)
-            table_w = min(980, max(540, n_cols * 135))
-            col_w = table_w / n_cols
-            row_h = 52
-            x0 = 165
-            y0 = cur_y - 24
-            # Draw horizontal & vertical grid lines
-            for r_i in range(n_rows + 1):
-                yy = y0 + r_i * row_h
-                ax.plot([x0, x0 + table_w], [yy, yy], color=ink, lw=1.4)
-            for c_i in range(n_cols + 1):
-                xx = x0 + c_i * col_w
-                ax.plot([xx, xx], [y0, y0 + n_rows * row_h], color=ink, lw=1.4)
-            cell_fs = 14.0 if n_cols <= 6 else 12.0
-            for r_i, row in enumerate(rows):
-                for c_i, val in enumerate(row):
-                    cx = x0 + (c_i + 0.5) * col_w + float(rng.uniform(-2, 2))
-                    cy = y0 + (r_i + 0.54) * row_h + float(rng.uniform(-1.5, 1.5))
-                    ax.text(cx, cy, str(val), fontsize=cell_fs, color=ink, ha="center", va="center")
-            cur_y = y0 + n_rows * row_h + LINE_SPACING * 0.85
-        elif kind == "plot":
-            used_h = _draw_embedded_plot(ax, content, cur_y - 10, ink)
-            cur_y += used_h + LINE_SPACING * 0.6
+    delta_lum = (tooth + 0.010 * pulp + relief - 0.045 * fibers) * texture_strength
+    paper[:, :, 0] += delta_lum * 1.03
+    paper[:, :, 1] += delta_lum * 1.00
+    paper[:, :, 2] += delta_lum * 0.94 - 0.008 * fibers * texture_strength
+    paper = np.clip(paper, 0.0, 1.0)
+
+    # 3) 印刷 5mm 方格线（同步微倾角旋转，正片叠底融入纸纹）
+    gx0, gy0 = margin_x + grid_inset_x, margin_y + grid_inset_y
+    n_cols = (w - 2 * gx0) // grid_step
+    n_rows = (h - 2 * gy0) // grid_step
+    gx1, gy1 = gx0 + n_cols * grid_step, gy0 + n_rows * grid_step
+
+    grid = np.zeros((h, w), dtype=np.float32)
+    for c in range(n_cols + 1):
+        x = gx0 + c * grid_step
+        grid[gy0:gy1 + 1, max(0, x - 1):min(w, x + 1)] = np.maximum(
+            grid[gy0:gy1 + 1, max(0, x - 1):min(w, x + 1)], 1.25 if c in (0, n_cols) else 1.0
+        )
+    for r in range(n_rows + 1):
+        y = gy0 + r * grid_step
+        grid[max(0, y - 1):min(h, y + 1), gx0:gx1 + 1] = np.maximum(
+            grid[max(0, y - 1):min(h, y + 1), gx0:gx1 + 1], 1.25 if r in (0, n_rows) else 1.0
+        )
+
+    grid = _rotate_layer(gaussian_filter(grid, sigma=0.55), tilt_deg)
+    g_a = np.clip(grid * grid_alpha, 0.0, 0.65)[:, :, None]
+    g_col = np.array(grid_color, dtype=np.float32)[None, None, :]
+    paper = paper * (1.0 - g_a) + (paper * g_col) * g_a
+
+    out = canvas * (1.0 - paper_mask[:, :, None]) + paper * paper_mask[:, :, None]
+    out = np.clip(out + rng.normal(0, 0.004, (h, w, 3)).astype(np.float32), 0.0, 1.0)
+    return out, paper_mask, (gx0, gy0)
+
+
+def _tokenize_mixed(text: str) -> list[tuple[str, str]]:
+    tokens = []
+    for part in _RE_MATH.split(text):
+        if not part:
+            continue
+        if part.startswith("$") and part.endswith("$"):
+            tokens.append(("math", part))
+        else:
+            tokens.extend(("char", ch) for ch in part)
+    return tokens
+
+
+def render_handwritten_grid_page(
+    lines: list[tuple[float, float, str, float]],
+    output_path: str,
+    width: int = 1600,
+    height: int = 2360,
+    grid_step: int = 36,
+    line_spacing: float = 72.0,
+    top_grid_rows: float = 1.6,
+    ink_rgb: tuple[int, int, int] = (26, 31, 42),
+    paper_texture_strength: float = 1.15,
+    tilt_deg: float = -0.55,
+    seed: int = 202612,
+) -> str:
+    """将手写行列表渲染并物理正片叠底合成到方格纹理纸画布上。"""
+    rng = np.random.default_rng(seed)
+    bg_arr, paper_mask, (gx0, gy0) = build_grid_paper_canvas(
+        w=width,
+        h=height,
+        grid_step=grid_step,
+        texture_strength=paper_texture_strength,
+        tilt_deg=tilt_deg,
+        seed=seed,
+    )
+
+    dpi = 220
+    fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor="none")
+    ax = fig.add_axes([0, 0, 1, 1], facecolor="none")
+    ax.set_xlim(0, width)
+    ax.set_ylim(height, 0)
+    ax.axis("off")
+    renderer = fig.canvas.get_renderer()
+    ink_hex = "#{:02x}{:02x}{:02x}".format(*ink_rgb)
+
+    for x_off, row_idx, raw_text, base_size in lines:
+        text = _RE_GE.sub(r"\\geq", _RE_LE.sub(r"\\leq", raw_text))
+        x_start = gx0 + x_off
+        y_base = gy0 + top_grid_rows * grid_step + row_idx * line_spacing
+        line_slope = float(rng.uniform(-0.005, 0.0045))
+        cur_x = x_start + float(rng.uniform(-5.0, 7.0))
+        y_walk = 0.0
+
+        for kind, tok in _tokenize_mixed(text):
+            if tok == " ":
+                cur_x += base_size * 0.55
+                continue
+            y_walk = 0.65 * y_walk + float(rng.uniform(-1.9, 1.9))
+            y_pos = y_base + (cur_x - x_start) * line_slope + y_walk
+
+            if kind == "char":
+                sz = base_size * float(rng.uniform(0.92, 1.09))
+                rot = float(rng.uniform(-4.0, 4.0))
+                tx, ty = cur_x, y_pos
+            else:
+                sz = base_size * float(rng.uniform(1.03, 1.11))
+                rot = float(rng.uniform(-1.3, 1.3))
+                tx, ty = cur_x + 3.0, y_pos + float(rng.uniform(-1.5, 1.5))
+
+            t = ax.text(tx, ty, tok, fontsize=sz, color=ink_hex, va="baseline", ha="left", rotation=rot, rotation_mode="anchor")
+            bb = t.get_window_extent(renderer=renderer)
+            if kind == "char":
+                cur_x += max(bb.width, sz * 1.12) + float(rng.uniform(-1.8, 2.8))
+            else:
+                cur_x += bb.width + float(rng.uniform(3.5, 7.0))
 
     fig.canvas.draw()
-    rgba = np.asarray(fig.canvas.buffer_rgba(), dtype=np.uint8).copy()
+    ink_alpha = np.asarray(fig.canvas.buffer_rgba(), dtype=np.uint8)[:, :, 3].astype(np.float32)
     plt.close(fig)
 
-    # Fast smooth elastic handwriting displacement (computed at 1/4 res)
-    sh, sw = max(8, H // 4), max(8, W // 4)
-    dx_s = gaussian_filter(rng.normal(0, 1.0, (sh, sw)).astype(np.float32), sigma=3.5) * 11.0
-    dy_s = gaussian_filter(rng.normal(0, 1.0, (sh, sw)).astype(np.float32), sigma=3.5) * 11.0
-    dx = np.array(Image.fromarray(dx_s).resize((W, H), Image.BILINEAR))
-    dy = np.array(Image.fromarray(dy_s).resize((W, H), Image.BILINEAR))
+    # 双尺度有机笔画形变 + 与纸张同步微倾角旋转
+    dx = _smooth_field(rng, width, height, 4, 5.0) * 10.0 + gaussian_filter(rng.normal(0, 1, (height, width)).astype(np.float32), 1.4) * 1.5
+    dy = _smooth_field(rng, width, height, 4, 5.0) * 10.0 + gaussian_filter(rng.normal(0, 1, (height, width)).astype(np.float32), 1.4) * 1.5
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    alpha = map_coordinates(ink_alpha, [np.clip(yy + dy, 0, height - 1), np.clip(xx + dx, 0, width - 1)], order=1, mode="nearest") / 255.0
+    alpha = _rotate_layer(alpha, tilt_deg) * paper_mask
 
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    coords = [np.clip(yy + dy, 0, H - 1), np.clip(xx + dx, 0, W - 1)]
-    alpha_w = map_coordinates(rgba[:, :, 3].astype(np.float32), coords, order=1, mode="nearest") / 255.0
+    # 中性笔毛细渗透 + 书写力度起伏 + 吃进纸张颗粒纹理
+    alpha = np.clip(0.70 * alpha + 0.30 * gaussian_filter(alpha, sigma=0.62), 0.0, 1.0)
+    pressure = np.clip(_smooth_field(rng, width, height, 4, 4.5, mean=0.90, std=0.09), 0.74, 1.0)
+    lum = 0.299 * bg_arr[:, :, 0] + 0.587 * bg_arr[:, :, 1] + 0.114 * bg_arr[:, :, 2]
+    tooth_bite = 1.0 - np.clip((lum - gaussian_filter(lum, sigma=2.2)) * 5.0, -0.07, 0.18)
+    alpha = np.clip(alpha * pressure * tooth_bite, 0.0, 1.0)[:, :, None]
 
-    # Pen-pressure ink opacity modulation (downsampled)
-    iv_s = gaussian_filter(rng.normal(0.91, 0.11, (sh, sw)).astype(np.float32), sigma=4.0)
-    ink_var = np.clip(np.array(Image.fromarray(iv_s).resize((W, H), Image.BILINEAR)), 0.72, 1.0)
-    alpha = np.clip(alpha_w * ink_var, 0.0, 1.0)[:, :, None]
+    # 物理正片叠底合成
+    ink_albedo = np.array([c / 255.0 for c in ink_rgb], dtype=np.float32)
+    comp = bg_arr * (1.0 - alpha) + (bg_arr * ink_albedo * 1.12) * alpha
+    comp = np.clip(comp + rng.normal(0, 0.0038, (height, width, 3)).astype(np.float32) * alpha, 0.0, 1.0)
 
-    # Multiply-style ink absorption into paper albedo
-    paper_albedo = _get_paper_albedo(W, H, variant)
-    ink_rgb = np.array([28/255.0, 34/255.0, 46/255.0], dtype=np.float32)
-    surface = paper_albedo * (1.0 - alpha) + (paper_albedo * ink_rgb * 1.12) * alpha
-
-    # Directional lighting + spine shadow + camera feel
-    lighting = _compute_lighting_field(W, H, variant)
-    lit = surface * lighting
-    iso_noise = rng.normal(0, 0.008, (H, W, 3)).astype(np.float32)
-    final_rgb = np.clip((lit + iso_noise) * 255.0, 0, 255).astype(np.uint8)
-
-    img = Image.fromarray(final_rgb, mode="RGB")
-    img = img.filter(ImageFilter.GaussianBlur(radius=0.35))
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    img.save(out_path, format="JPEG", quality=88, optimize=True)
-    return out_path
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    Image.fromarray((comp * 255.0).astype(np.uint8), mode="RGB").save(output_path, format="JPEG", quality=92, subsampling=0)
+    return output_path
